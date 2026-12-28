@@ -12,7 +12,7 @@ import UIKit
 import UniformTypeIdentifiers
 import Combine
 
-struct importedfont: Identifiable, Codable {
+struct importedfont: Identifiable, Codable, Equatable {
     var id: String { name }
     let name: String
     let path: String
@@ -22,14 +22,21 @@ enum styletarget: String, CaseIterable {
     case standard = "Standard"
     case mono = "Mono"
     case italic = "Italic"
+    case clock = "Lock Screen Clock"
 
     var path: String {
         switch self {
             case .standard: return laramgr.fontpath
             case .mono: return laramgr.monofontpath
             case .italic: return laramgr.italicfontpath
+            case .clock: return "/System/Library/Fonts/Core/ADTNumeric.ttc"
         }
     }
+
+    var fileName: String { (path as NSString).lastPathComponent }
+
+    /// Shown under the target picker so people see exactly what gets replaced.
+    var displayPath: String { path }
 }
 
 enum FontOverwriteSafety {
@@ -85,22 +92,62 @@ enum FontOverwriteSafety {
             .appendingPathComponent((target as NSString).lastPathComponent)
     }
 
-    static func backupAndOverwrite(mgr: laramgr, target: String, sourceURL: URL) -> (ok: Bool, message: String) {
+    // MARK: - applied-state marker
+
+    private static func appliedKey(_ target: String) -> String { "lara.fontapplied:" + target }
+
+    static func appliedFontName(for target: String) -> String? {
+        UserDefaults.standard.string(forKey: appliedKey(target))
+    }
+
+    private static func markApplied(_ name: String?, for target: String) {
+        let key = appliedKey(target)
+        if let name, !name.isEmpty {
+            UserDefaults.standard.set(name, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    // MARK: - adapt + write
+
+    /// Import path: validate, adapt the font to the system font (weight axes /
+    /// collection faces), back up the original and write it. This is the single
+    /// entry point used by the importer, the custom-font list and repo fonts.
+    static func apply(mgr: laramgr, target: String, sourceURL: URL) -> (ok: Bool, message: String) {
         if isBlockedTarget(target) {
             return (false, L("Emoji/system-critical fonts are protected and cannot be overwritten."))
         }
         if let why = validateSourceFont(sourceURL) {
             return (false, why)
         }
-        guard let sourceData = try? Data(contentsOf: sourceURL) else {
-            return (false, L("Could not read the selected font file."))
-        }
         guard let original = readFile(mgr, target), !original.isEmpty else {
             return (false, L("Could not read the current system font."))
         }
-        guard sourceData.count <= original.count else {
-            return (false, LF("Font is too large (%d > %d bytes).", sourceData.count, original.count))
+
+        // Adapt to the system font's identity (same as Font Patcher). The C
+        // helper also answers "no adaptation needed" by handing the source back.
+        var outBuf = cyCStringBuffer(1024)
+        var noteBuf = cyCStringBuffer(512)
+        let adapted = target.withCString { tp in
+            sourceURL.path.withCString { sp in
+                cy_fontpatch_adapt_file(tp, sp, &outBuf, outBuf.count, &noteBuf, noteBuf.count)
+            }
         }
+        let note = cyString(from: noteBuf)
+        guard adapted else {
+            return (false, note.isEmpty ? L("Font adaptation failed.") : note)
+        }
+        let outPath = cyString(from: outBuf)
+        guard let patched = try? Data(contentsOf: URL(fileURLWithPath: outPath)) else {
+            return (false, L("Could not read the patched font."))
+        }
+        defer { try? FileManager.default.removeItem(atPath: outPath) }
+
+        guard patched.count <= original.count else {
+            return (false, LF("Font is too large (%ld > %ld bytes).", patched.count, original.count))
+        }
+
         let backup = backupURL(for: target)
         do {
             try FileManager.default.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -110,18 +157,21 @@ enum FontOverwriteSafety {
         } catch {
             return (false, L("Could not back up the original font."))
         }
-        let res = mgr.lara_overwritefile(target: target, data: sourceData)
+
+        let res = mgr.lara_overwritefile(target: target, data: patched)
         guard res.ok else { return (false, res.message) }
         if let check = readFile(mgr, target) {
-            let prefixOK = check.count >= sourceData.count && check.prefix(sourceData.count) == sourceData
-            let tailOK = check.dropFirst(sourceData.count).allSatisfy { $0 == 0 }
+            let prefixOK = check.count >= patched.count && check.prefix(patched.count) == patched
+            let tailOK = check.dropFirst(patched.count).allSatisfy { $0 == 0 }
             if !(prefixOK && tailOK) {
                 _ = mgr.lara_overwritefile(target: target, data: original)
                 return (false, L("Font verification failed; original restored."))
             }
         }
         lara_flush_font_caches()
-        return (true, L("Font applied. Respring to see the change."))
+        markApplied(sourceURL.deletingPathExtension().lastPathComponent, for: target)
+        let detail = note.isEmpty ? L("Font applied.") : note
+        return (true, LF("Applied: %@", detail) + " " + L("Respring to see the change."))
     }
 
     static func restore(mgr: laramgr, target: String) -> (ok: Bool, message: String) {
@@ -132,6 +182,7 @@ enum FontOverwriteSafety {
         let res = mgr.lara_overwritefile(target: target, data: data)
         if res.ok {
             lara_flush_font_caches()
+            markApplied(nil, for: target)
             return (true, L("Original font restored. Respring to apply."))
         }
         return (false, res.message)
@@ -145,14 +196,98 @@ struct FontPicker: View {
     @StateObject private var repostore = fontrepostore()
     @State private var showrepomgr = false
     @State private var selectedTarget: styletarget = .standard
+    @State private var applying = false
+    @State private var status: String = ""
+    @State private var appliedName: String? = nil
     private let emojipath = "/System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc"
+
+    private var fontsDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Fonts", isDirectory: true)
+            .appendingPathComponent("Imported", isDirectory: true)
+    }
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
+                    Picker("Target Style", selection: $selectedTarget) {
+                        ForEach(styletarget.allCases, id: \.self) { target in
+                            Text(L(target.rawValue)).tag(target)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    HStack {
+                        Text(L("Writes to"))
+                        Spacer()
+                        Text(selectedTarget.fileName)
+                            .font(.caption).monospaced().foregroundColor(.secondary)
+                    }
+
+                    Button {
+                        showimporter = true
+                    } label: {
+                        Label(L("Import Font File & Apply"), systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(applying)
+
+                    if applying {
+                        HStack {
+                            Text(L("Applying…"))
+                            Spacer()
+                            ProgressView()
+                        }
+                    }
+
+                    if !status.isEmpty {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundColor(status.hasPrefix("❌") ? .orange : .secondary)
+                    }
+                } header: {
+                    Text(L("Import & Switch System Font"))
+                } footer: {
+                    Text(L("Pick a .ttf / .otf / .ttc from Files. The font is adapted to the system font's weight axes (and every Lock Screen clock face), the original is backed up in Documents/Fonts/Originals, then written over the target. Needs VFS or sandbox escape. Respring to apply."))
+                }
+
+                Section {
+                    if customfonts.isEmpty {
+                        Text(L("No fonts imported yet.")).foregroundColor(.secondary)
+                    }
+                    ForEach(customfonts) { font in
+                        Button {
+                            applyFont(path: font.path, name: font.name)
+                        } label: {
+                            HStack {
+                                Text(font.name)
+                                    .font(viewfontfile(path: font.path, size: 17))
+                                    .lineLimit(1)
+                                Spacer()
+                                if appliedName == font.name {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                        .disabled(applying)
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                removeFont(font)
+                            } label: {
+                                Text(L("Remove"))
+                            }
+                        }
+                    }
+                } header: {
+                    Text(L("My Fonts"))
+                } footer: {
+                    Text(L("Tap a font to switch the selected target to it. Grey/large text may fail to fit — the system font slot is a fixed size."))
+                }
+
+                Section {
                     if repostore.repos.isEmpty {
-                        Text("No repos added yet.")
+                        Text(L("No repos added yet."))
                             .foregroundColor(.secondary)
                     }
                 }
@@ -161,11 +296,11 @@ struct FontPicker: View {
                     Section {
                         if let repodata = repo.data {
                             ForEach(repodata.fonts) { font in
-                                repofontrow(mgr: mgr, repo: repodata, font: font, repostore: repostore)
+                                repofontrow(mgr: mgr, repo: repodata, font: font, repostore: repostore, target: selectedTarget)
                             }
                         } else {
                             HStack {
-                                Text("Loading...")
+                                Text(L("Loading..."))
                                 Spacer()
                                 
                                 if repo.isloading {
@@ -195,66 +330,47 @@ struct FontPicker: View {
                         }
                     }
                 }
-	                
+
                 Section {
-                    Picker("Target Style", selection: $selectedTarget) {
-                        ForEach(styletarget.allCases, id: \.self) { target in
-                            Text(L(target.rawValue)).tag(target)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.vertical, 5)
                     Button(role: .destructive) {
                         let result = FontOverwriteSafety.restore(mgr: mgr, target: selectedTarget.path)
+                        appliedName = FontOverwriteSafety.appliedFontName(for: selectedTarget.path)
+                        status = result.message
                         mgr.logmsg("[Fonts] restore target=\(selectedTarget.rawValue) ok=\(result.ok) \(result.message)")
                     } label: {
                         Label(L("Restore Original Font"), systemImage: "arrow.counterclockwise")
                     }
-
-                    if !customfonts.isEmpty {
-                        ForEach(customfonts) { font in
-                            Button {
-                                if !FileManager.default.fileExists(atPath: font.path) {
-                                    mgr.logmsg("custom font missing: \(font.name)")
-                                    customfonts.removeAll { $0.name == font.name }
-                                    save(customfonts)
-                                    return
-                                }
-                                let url = URL(fileURLWithPath: font.path)
-                                let result = FontOverwriteSafety.backupAndOverwrite(mgr: mgr, target: selectedTarget.path, sourceURL: url)
-                                result.ok ? mgr.logmsg("font changed to \(font.name)") : mgr.logmsg("font overwrite refused: \(result.message)")
-                            } label: {
-                                Text(font.name)
-                                    .font(viewfontfile(path: font.path, size: 17))
-                            }
-                        }
-                    }
-                    
-                    Button("Import Font") {
-                        showimporter = true
-                    }
-                } header: {
-                    Text("Settings")
+                    .disabled(applying)
                 } footer: {
-                    Text("Some custom fonts will not work for app icons and other stuff, some will not work at all. If you want them to work, patch your .ttf [here](https://neonmodder123.github.io/lara-font-patcher/).")
+                    Text(L("Restores the backup taken before the first overwrite of the selected target."))
                 }
-                
+
                 Section {
                     Text(globallogger.logs.last ?? L("No logs yet"))
                         .font(.system(size: 13, design: .monospaced))
                     
-                    Button("Respring") {
+                    Button(L("Respring")) {
                         mgr.respring()
                     }
                 }
             }
-            .navigationTitle("Font Overwrite")
+            .navigationTitle(L("Font Overwrite"))
             .task {
+                rescanImported()
+                appliedName = FontOverwriteSafety.appliedFontName(for: selectedTarget.path)
                 await repostore.refreshrepos()
+            }
+            .onChange(of: selectedTarget) { _, newValue in
+                appliedName = FontOverwriteSafety.appliedFontName(for: newValue.path)
+                status = ""
             }
             .fileImporter(
                 isPresented: $showimporter,
-                allowedContentTypes: [.font],
+                allowedContentTypes: [
+                    UTType(filenameExtension: "ttf") ?? .font,
+                    UTType(filenameExtension: "otf") ?? .font,
+                    UTType(filenameExtension: "ttc") ?? .font
+                ],
                 allowsMultipleSelection: false
             ) { result in
                 if case .success(let urls) = result, let importurl = urls.first {
@@ -275,33 +391,86 @@ struct FontPicker: View {
             }
         }
     }
-    
+
+    /// Import a picked file into Documents/Fonts/Imported and apply it right away.
     func importfont(_ url: URL) {
         if let why = FontOverwriteSafety.validateSourceFont(url) {
+            status = "❌ " + why
             mgr.logmsg("[Fonts] import refused: \(why)")
             return
         }
         let fm = FileManager.default
-        let dir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Custom")
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent(url.lastPathComponent)
-
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        try? fm.createDirectory(at: fontsDir, withIntermediateDirectories: true)
+        let dest = fontsDir.appendingPathComponent(url.lastPathComponent)
+        try? fm.removeItem(at: dest)
         do {
-            if !fm.fileExists(atPath: dest.path) {
-                try fm.copyItem(at: url, to: dest)
-            }
-
-            let name = url.deletingPathExtension().lastPathComponent
-            let font = importedfont(name: name, path: dest.path)
-
-            if !customfonts.contains(where: {$0.name == name}) {
-                customfonts.append(font)
-                save(customfonts)
-            }
-
+            try fm.copyItem(at: url, to: dest)
         } catch {
-            print("font import failed:", error)
+            status = "❌ " + L("Could not copy the font file into the app.")
+            mgr.logmsg("[Fonts] import copy failed: \(error.localizedDescription)")
+            return
+        }
+        let name = dest.deletingPathExtension().lastPathComponent
+        if !customfonts.contains(where: { $0.name == name }) {
+            customfonts.append(importedfont(name: name, path: dest.path))
+            save(customfonts)
+        }
+        applyFont(path: dest.path, name: name)
+    }
+
+    /// Apply an already imported font to the selected target, off the main thread.
+    func applyFont(path: String, name: String) {
+        guard FileManager.default.fileExists(atPath: path) else {
+            customfonts.removeAll { $0.path == path }
+            save(customfonts)
+            status = "❌ " + L("The font file is missing.")
+            return
+        }
+        guard mgr.sbxready || mgr.vfsready else {
+            status = "❌ " + L("VFS / sandbox escape is not ready. Run the exploit and initialize it first.")
+            return
+        }
+        applying = true
+        status = L("Adapting font…")
+        let target = selectedTarget
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = FontOverwriteSafety.apply(mgr: mgr, target: target.path, sourceURL: URL(fileURLWithPath: path))
+            DispatchQueue.main.async {
+                applying = false
+                status = (result.ok ? "" : "❌ ") + result.message
+                appliedName = FontOverwriteSafety.appliedFontName(for: target.path)
+                mgr.logmsg("[Fonts] target=\(target.rawValue) font=\(name) ok=\(result.ok) \(result.message)")
+            }
+        }
+    }
+
+    func removeFont(_ font: importedfont) {
+        try? FileManager.default.removeItem(atPath: font.path)
+        customfonts.removeAll { $0.path == font.path }
+        save(customfonts)
+    }
+
+    /// Merge the saved list with whatever is on disk in Documents/Fonts/Imported
+    /// and the legacy Documents/Custom folder.
+    func rescanImported() {
+        let fm = FileManager.default
+        var found: [importedfont] = []
+        var dirs: [URL] = [fontsDir]
+        dirs.append(fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Custom"))
+        for dir in dirs {
+            let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            for f in files where ["ttf", "otf", "ttc"].contains(f.pathExtension.lowercased()) {
+                let name = f.deletingPathExtension().lastPathComponent
+                if !found.contains(where: { $0.name == name }) {
+                    found.append(importedfont(name: name, path: f.path))
+                }
+            }
+        }
+        if found != customfonts {
+            customfonts = found.sorted { $0.name.lowercased() < $1.name.lowercased() }
+            save(customfonts)
         }
     }
 
@@ -421,6 +590,7 @@ struct repofontrow: View {
     let repo: fontrepodata
     let font: fontrepofont
     @ObservedObject var repostore: fontrepostore
+    let target: styletarget
 
     var body: some View {
         let localurl = localfonturl(repo: repo, font: font)
@@ -428,7 +598,7 @@ struct repofontrow: View {
 
         Button {
             if iddownloaded, let localurl {
-                let result = FontOverwriteSafety.backupAndOverwrite(mgr: mgr, target: laramgr.fontpath, sourceURL: localurl)
+                let result = FontOverwriteSafety.apply(mgr: mgr, target: target.path, sourceURL: localurl)
                 result.ok ? mgr.logmsg("font changed to \(font.name)") : mgr.logmsg("font overwrite refused: \(result.message)")
             } else {
                 Task {

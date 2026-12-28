@@ -25,15 +25,23 @@ jobs:
           xcode-version: latest-stable
 
       - name: show xcode version
-        run: xcodebuild -version
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
 
-      - name: install ldid
-        run: brew install ldid
+      - name: install ldid + xcpretty
+        run: brew install ldid xcpretty
 
       - name: build
         run: |
           chmod +x scripts/build_ipa.sh
           ./scripts/build_ipa.sh
+
+      - name: show ipa
+        if: always()
+        run: |
+          ls -lh build/ 2>/dev/null || true
+          tail -n 60 build/xcodebuild.log 2>/dev/null || true
 
       - name: upload artifact (PR only)
         if: github.event_name == 'pull_request'
