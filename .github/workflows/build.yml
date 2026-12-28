@@ -11,7 +11,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    # macos-26 排队很久（部分账号拿不到），改用 macos-15 + 它自带的最新 Xcode 26.x
+    runs-on: macos-15
+    timeout-minutes: 40
 
     steps:
       - name: checkout
@@ -26,6 +28,7 @@ jobs:
 
       - name: show xcode version
         run: |
+          echo "预装的 Xcode："; ls /Applications | grep -i '^Xcode' || true
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos || true
 
