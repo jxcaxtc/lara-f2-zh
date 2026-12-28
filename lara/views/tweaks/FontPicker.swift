@@ -360,7 +360,8 @@ struct FontPicker: View {
                 appliedName = FontOverwriteSafety.appliedFontName(for: selectedTarget.path)
                 await repostore.refreshrepos()
             }
-            .onChange(of: selectedTarget) { _, newValue in
+            // 用单参数版：双参数 + initial: 的 onChange 需要 iOS 17，工程部署目标是 16.0
+            .onChange(of: selectedTarget) { newValue in
                 appliedName = FontOverwriteSafety.appliedFontName(for: newValue.path)
                 status = ""
             }
