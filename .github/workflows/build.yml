@@ -32,6 +32,20 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos || true
 
+      - name: probe vm_statistics64 尺寸
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          cat > /tmp/probe.c <<'EOFC'
+          #include <mach/vm_statistics.h>
+          #include <mach/host_info.h>
+          long probe_sizeof = sizeof(vm_statistics64_data_t);
+          long probe_count = HOST_VM_INFO64_COUNT;
+          EOFC
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -isysroot "$SDK" \
+            -S -emit-llvm -o /tmp/probe.ll /tmp/probe.c 2>/dev/null || true
+          echo "--- vm_statistics64 在 $(basename "$SDK") 里 ---"
+          grep -E '@probe_(sizeof|count) ' /tmp/probe.ll || echo "probe failed"
+
       - name: install ldid
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
