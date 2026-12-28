@@ -29,8 +29,15 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos || true
 
-      - name: install ldid + xcpretty
-        run: brew install ldid xcpretty
+      - name: install ldid
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install ldid
+          command -v ldid && ldid 2>&1 | head -3 || true
+
+      - name: install xcpretty (optional)
+        continue-on-error: true
+        run: sudo gem install xcpretty --no-document
 
       - name: build
         run: |
