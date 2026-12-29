@@ -26,7 +26,7 @@ struct LaraLoaderCapabilities: View {
                 Circle()
                     .fill(ready ? Color.green : Color.orange)
                     .frame(width: 8, height: 8)
-                Text(broken ? "SpringBoard session faulted" : ready ? "SpringBoard connected" : "SpringBoard unavailable")
+                Text(L(broken ? "SpringBoard session faulted" : ready ? "SpringBoard connected" : "SpringBoard unavailable"))
                     .font(.body.weight(.semibold))
             }
             if mgr.sceneTransitioning || mgr.rcrunning {
@@ -135,7 +135,7 @@ struct LaraLoaderCapabilities: View {
         let host = session.host as? LaraTweakHost
         let unknown = host?.needsRecovery == true || (enabled && host?.confirmed != true)
         return LabeledContent(name) {
-            Text(unknown ? "Unconfirmed" : enabled ? "On" : "Off")
+            Text(L(unknown ? "Unconfirmed" : enabled ? "On" : "Off"))
                 .font(.subheadline.weight(enabled || unknown ? .semibold : .regular))
                 .foregroundStyle(unknown ? Color.orange : enabled ? Color.green : Color.secondary)
         }

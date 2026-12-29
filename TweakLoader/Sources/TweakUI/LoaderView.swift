@@ -354,9 +354,9 @@ private enum Sheet: Identifiable {
                             .fill(statusColor)
                             .frame(width: 8, height: 8)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(session.host.isAvailable ? session.host.name : "Offline · Preview only")
+                            Text(session.host.isAvailable ? session.host.name : TLocalized("Offline · Preview only"))
                                 .font(.headline)
-                            Text(session.hasUnappliedChanges ? "Unapplied draft changes" : session.applied != nil ? "Applied on host" : "Not yet applied")
+                            Text(TLocalized(session.hasUnappliedChanges ? "Unapplied draft changes" : session.applied != nil ? "Applied on host" : "Not yet applied"))
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }

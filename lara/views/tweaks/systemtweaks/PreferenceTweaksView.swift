@@ -63,7 +63,9 @@ struct PreferenceTweaksView: View {
             } else {
                 hits = all.filter {
                     $0.title.localizedCaseInsensitiveContains(term)
+                        || L($0.title).localizedCaseInsensitiveContains(term)
                         || $0.detail.localizedCaseInsensitiveContains(term)
+                        || L($0.detail).localizedCaseInsensitiveContains(term)
                         || $0.key.localizedCaseInsensitiveContains(term)
                 }
             }
@@ -74,7 +76,7 @@ struct PreferenceTweaksView: View {
     var body: some View {
         List {
             Section {
-                Text(intro)
+                Text(L(intro))
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -94,7 +96,7 @@ struct PreferenceTweaksView: View {
                 Section {
                     HStack(spacing: 10) {
                         ProgressView()
-                        Text(model.busy ? "Writing preferences…" : "Reading preferences…")
+                        Text(L(model.busy ? "Writing preferences…" : "Reading preferences…"))
                             .foregroundColor(.secondary)
                     }
                 }
@@ -115,7 +117,7 @@ struct PreferenceTweaksView: View {
                         }
                     } label: {
                         HStack {
-                            Label(entry.group, systemImage: icon(for: entry.group))
+                            Label(L(entry.group), systemImage: icon(for: entry.group))
                                 .font(.headline)
                             Spacer()
                             if trimmedQuery.isEmpty {
@@ -127,7 +129,7 @@ struct PreferenceTweaksView: View {
                     }
                 } footer: {
                     if let footer = footerText(for: entry.group) {
-                        Text(footer)
+                        Text(L(footer))
                     }
                 }
             }
@@ -145,7 +147,7 @@ struct PreferenceTweaksView: View {
                 }
             }
         }
-        .navigationTitle(navigationTitle)
+        .navigationTitle(L(navigationTitle))
         .searchable(
             text: $query,
             placement: .navigationBarDrawer(displayMode: .always),
@@ -206,13 +208,13 @@ struct PreferenceTweaksView: View {
     @ViewBuilder
     private func tweakLabel(_ tweak: PreferenceTweak) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(tweak.title)
-            Text(tweak.detail)
+            Text(L(tweak.title))
+            Text(L(tweak.detail))
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let note = tweak.note {
-                Text(note)
+                Text(L(note))
                     .font(.caption2)
                     .foregroundColor(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -253,12 +255,12 @@ struct PreferenceTweaksView: View {
     private func sliderValueText(for tweak: PreferenceTweak, value: Double) -> String {
         if tweak.key == "UIAnimationDragCoefficient" {
             if abs(value - 1.0) < 0.005 {
-                return "1.00 (stock)"
+                return L("1.00 (stock)")
             }
             if value < 1.0 {
-                return String(format: "%.2f (%.1fx faster)", value, 1.0 / max(value, 0.01))
+                return String(format: L("%.2f (%.1fx faster)"), value, 1.0 / max(value, 0.01))
             }
-            return String(format: "%.2f (%.1fx slower)", value, value)
+            return String(format: L("%.2f (%.1fx slower)"), value, value)
         }
         return String(format: "%.2f", value)
     }

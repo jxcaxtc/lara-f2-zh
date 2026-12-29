@@ -187,6 +187,42 @@ enum FontOverwriteSafety {
         }
         return (false, res.message)
     }
+
+    /// 中文字体（PingFang 之类）专用的应用流程。
+    /// 先按常规“保留系统字体身份、替换字形”的流程走；如果目标字体是 CFF
+    /// （PostScript）轮廓，font_patcher 不支持，就退回“把系统字体的 name 表
+    /// 搬到用户字体上，再整文件替换”，这样 CoreText 仍按原名找到它。
+    static func applyCJK(mgr: laramgr, target: String, sourceURL: URL) -> (ok: Bool, message: String) {
+        if let why = validateSourceFont(sourceURL) {
+            return (false, why)
+        }
+        guard CJKFontSupport.hasCJKCoverage(sourceURL) else {
+            return (false, L("This font has no Chinese glyphs, so Chinese text would turn into boxes. Pick a font that includes Chinese."))
+        }
+        let first = apply(mgr: mgr, target: target, sourceURL: sourceURL)
+        if first.ok { return first }
+
+        guard let sourceData = try? Data(contentsOf: sourceURL),
+              let original = readFile(mgr, target), !original.isEmpty,
+              let merged = CJKFontSupport.renaming(source: sourceData, toMatch: original),
+              merged.count >= 12 else {
+            return (false, first.message)
+        }
+        let backup = backupURL(for: target)
+        do {
+            try FileManager.default.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: backup.path) {
+                try original.write(to: backup, options: .atomic)
+            }
+        } catch {
+            return (false, L("Could not back up the original font."))
+        }
+        let res = mgr.lara_overwritefile(target: target, data: merged)
+        guard res.ok else { return (false, res.message) }
+        lara_flush_font_caches()
+        markApplied(sourceURL.deletingPathExtension().lastPathComponent, for: target)
+        return (true, L("Font applied.") + " " + L("Respring to see the change."))
+    }
 }
 
 struct FontPicker: View {
@@ -199,7 +235,15 @@ struct FontPicker: View {
     @State private var applying = false
     @State private var status: String = ""
     @State private var appliedName: String? = nil
+    /// 扫描到的中文字体（PingFang 等），空字符串表示“不替换中文”
+    @State private var cjkTargets: [CJKFontTarget] = []
+    @State private var selectedCJK: String = ""
     private let emojipath = "/System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc"
+
+    private var activePath: String { selectedCJK.isEmpty ? selectedTarget.path : selectedCJK }
+    private var activeLabel: String {
+        selectedCJK.isEmpty ? selectedTarget.rawValue : (selectedCJK as NSString).lastPathComponent
+    }
 
     private var fontsDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -217,12 +261,24 @@ struct FontPicker: View {
                         }
                     }
                     .pickerStyle(.menu)
+                    .disabled(!selectedCJK.isEmpty)
+
+                    if !cjkTargets.isEmpty {
+                        Picker(L("Chinese (CJK)"), selection: $selectedCJK) {
+                            Text(L("Don't replace Chinese")).tag("")
+                            ForEach(cjkTargets) { target in
+                                Text(target.displayName).tag(target.path)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    }
 
                     HStack {
                         Text(L("Writes to"))
                         Spacer()
-                        Text(selectedTarget.fileName)
+                        Text(activeLabel)
                             .font(.caption).monospaced().foregroundColor(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
                     }
 
                     Button {
@@ -249,6 +305,7 @@ struct FontPicker: View {
                     Text(L("Import & Switch System Font"))
                 } footer: {
                     Text(L("Pick a .ttf / .otf / .ttc from Files. The font is adapted to the system font's weight axes (and every Lock Screen clock face), the original is backed up in Documents/Fonts/Originals, then written over the target. Needs VFS or sandbox escape. Respring to apply."))
+                    Text(L("Chinese is drawn by a separate font (PingFang). To change Chinese text as well, pick a Chinese (CJK) target above — the font must contain Chinese glyphs, otherwise Chinese turns into boxes."))
                 }
 
                 Section {
@@ -333,10 +390,10 @@ struct FontPicker: View {
 
                 Section {
                     Button(role: .destructive) {
-                        let result = FontOverwriteSafety.restore(mgr: mgr, target: selectedTarget.path)
-                        appliedName = FontOverwriteSafety.appliedFontName(for: selectedTarget.path)
+                        let result = FontOverwriteSafety.restore(mgr: mgr, target: activePath)
+                        appliedName = FontOverwriteSafety.appliedFontName(for: activePath)
                         status = result.message
-                        mgr.logmsg("[Fonts] restore target=\(selectedTarget.rawValue) ok=\(result.ok) \(result.message)")
+                        mgr.logmsg("[Fonts] restore target=\(activeLabel) ok=\(result.ok) \(result.message)")
                     } label: {
                         Label(L("Restore Original Font"), systemImage: "arrow.counterclockwise")
                     }
@@ -357,12 +414,17 @@ struct FontPicker: View {
             .navigationTitle(L("Font Overwrite"))
             .task {
                 rescanImported()
-                appliedName = FontOverwriteSafety.appliedFontName(for: selectedTarget.path)
+                cjkTargets = CJKFontSupport.discover()
+                appliedName = FontOverwriteSafety.appliedFontName(for: activePath)
                 await repostore.refreshrepos()
             }
             // 用单参数版：双参数 + initial: 的 onChange 需要 iOS 17，工程部署目标是 16.0
-            .onChange(of: selectedTarget) { newValue in
-                appliedName = FontOverwriteSafety.appliedFontName(for: newValue.path)
+            .onChange(of: selectedTarget) { _ in
+                appliedName = FontOverwriteSafety.appliedFontName(for: activePath)
+                status = ""
+            }
+            .onChange(of: selectedCJK) { _ in
+                appliedName = FontOverwriteSafety.appliedFontName(for: activePath)
                 status = ""
             }
             .fileImporter(
@@ -435,14 +497,18 @@ struct FontPicker: View {
         }
         applying = true
         status = L("Adapting font…")
-        let target = selectedTarget
+        let targetPath = activePath
+        let targetLabel = activeLabel
+        let wantsCJK = !selectedCJK.isEmpty
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = FontOverwriteSafety.apply(mgr: mgr, target: target.path, sourceURL: URL(fileURLWithPath: path))
+            let result = wantsCJK
+                ? FontOverwriteSafety.applyCJK(mgr: mgr, target: targetPath, sourceURL: URL(fileURLWithPath: path))
+                : FontOverwriteSafety.apply(mgr: mgr, target: targetPath, sourceURL: URL(fileURLWithPath: path))
             DispatchQueue.main.async {
                 applying = false
                 status = (result.ok ? "" : "❌ ") + result.message
-                appliedName = FontOverwriteSafety.appliedFontName(for: target.path)
-                mgr.logmsg("[Fonts] target=\(target.rawValue) font=\(name) ok=\(result.ok) \(result.message)")
+                appliedName = FontOverwriteSafety.appliedFontName(for: targetPath)
+                mgr.logmsg("[Fonts] target=\(targetLabel) font=\(name) ok=\(result.ok) \(result.message)")
             }
         }
     }
